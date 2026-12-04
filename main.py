@@ -68,12 +68,23 @@ def get_media_info(req: InfoRequest):
     seen_labels = set()
     raw_formats = info.get("formats") or []
 
-    # Collect progressive video+audio MP4 options sorted highest-to-lowest resolution
+    # ১. সরাসরি সেরা অডিও+ভিডিও যুক্ত ফরম্যাট (Facebook/Direct MP4-এর জন্য সবচেয়ে নির্ভরযোগ্য)
+    formats_out.append({
+        "formatId": "best[ext=mp4]/best",
+        "label": "Best Video + Audio (MP4)",
+        "ext": "mp4",
+        "mediaType": "VIDEO",
+        "mimeType": "video/mp4",
+        "sizeBytes": -1,
+    })
+    seen_labels.add("Best Video + Audio (MP4)")
+
+    # ২. অন্যান্য ভিডিও+অডিও যুক্ত ফরম্যাটগুলো বের করা (Facebook-এর unknown codec সহ)
     progressive_video = [
         f for f in raw_formats
         if f.get("url")
-        and f.get("vcodec") not in (None, "none")
-        and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") != "none"
+        and f.get("acodec") != "none"
         and f.get("ext") in ("mp4", "webm")
     ]
     progressive_video.sort(key=lambda x: x.get("height") or 0, reverse=True)
@@ -81,7 +92,14 @@ def get_media_info(req: InfoRequest):
     for f in progressive_video:
         height = f.get("height")
         ext = (f.get("ext") or "mp4").lower()
-        label = f"{height}p {ext.upper()}" if height else f"Video ({ext.upper()})"
+        fmt_note = f.get("format_note") or ""
+        if height:
+            label = f"{height}p {ext.upper()}"
+        elif fmt_note:
+            label = f"{fmt_note} ({ext.upper()})"
+        else:
+            label = f"Video ({ext.upper()})"
+
         if label in seen_labels:
             continue
         seen_labels.add(label)
@@ -94,11 +112,11 @@ def get_media_info(req: InfoRequest):
             "sizeBytes": f.get("filesize") or f.get("filesize_approx") or -1,
         })
 
-    # Collect best direct audio stream (M4A/MP3/WebM audio)
+    # ৩. শুধু অডিও ফরম্যাট (যদি ইউজার শুধু অডিও নামাতে চায়)
     audio_only = [
         f for f in raw_formats
         if f.get("url")
-        and f.get("vcodec") in (None, "none")
+        and f.get("vcodec") == "none"
         and f.get("acodec") not in (None, "none")
     ]
     audio_only.sort(key=lambda x: x.get("abr") or 0, reverse=True)
@@ -107,28 +125,12 @@ def get_media_info(req: InfoRequest):
         ext = (best_audio.get("ext") or "m4a").lower()
         formats_out.append({
             "formatId": str(best_audio.get("format_id")),
-            "label": f"Audio ({ext.upper()})",
+            "label": f"Audio Only ({ext.upper()})",
             "ext": ext,
             "mediaType": "AUDIO",
             "mimeType": "audio/mpeg" if ext == "mp3" else ("audio/webm" if ext == "webm" else "audio/mp4"),
             "sizeBytes": best_audio.get("filesize") or best_audio.get("filesize_approx") or -1,
         })
-
-    # Fallback for single direct stream URLs
-    if not formats_out and info.get("url"):
-        ext = (info.get("ext") or "mp4").lower()
-        is_audio = ext in ("mp3", "m4a", "aac", "flac", "wav", "ogg")
-        formats_out.append({
-            "formatId": str(info.get("format_id") or "best"),
-            "label": f"Direct ({ext.upper()})",
-            "ext": ext,
-            "mediaType": "AUDIO" if is_audio else "VIDEO",
-            "mimeType": "audio/mpeg" if ext == "mp3" else ("audio/mp4" if is_audio else "video/mp4"),
-            "sizeBytes": info.get("filesize") or info.get("filesize_approx") or -1,
-        })
-
-    if not formats_out:
-        raise HTTPException(status_code=404, detail="No direct downloadable formats found for this URL.")
 
     return {
         "title": info.get("title") or "Media Stream",
@@ -142,7 +144,7 @@ def get_media_info(req: InfoRequest):
 @app.post("/api/download")
 def get_download_url(req: DownloadRequest):
     url = _validate_http_url(req.url)
-    requested_id = req.formatId or req.format or "best"
+    requested_id = req.formatId or req.format or "best[ext=mp4]/best"
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -167,3 +169,4 @@ def get_download_url(req: DownloadRequest):
         raise HTTPException(status_code=404, detail="No direct stream URL returned for the chosen format.")
 
     return {"downloadUrl": direct_url}
+    
