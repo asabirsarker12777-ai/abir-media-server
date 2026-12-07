@@ -1,18 +1,30 @@
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlparse
+
+import yt_dlp
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from urllib.parse import urlparse
-import yt_dlp
 
-app = FastAPI(title="Personal Media Archiver API")
+app = FastAPI(title="ABIR PLAYER Media Backend")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+}
 
 
 class InfoRequest(BaseModel):
@@ -21,152 +33,213 @@ class InfoRequest(BaseModel):
 
 class DownloadRequest(BaseModel):
     url: str
-    formatId: str | None = None
     format: str | None = None
+    formatId: str | None = None
     quality: str | None = None
     ext: str | None = None
 
 
 def _validate_http_url(raw_url: str) -> str:
-    clean = (raw_url or "").strip()
-    parsed = urlparse(clean)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    clean_url = (raw_url or "").strip()
+    if not clean_url:
         raise HTTPException(status_code=400, detail="Enter a valid http:// or https:// media URL.")
-    return clean
+    parsed = urlparse(clean_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Enter a valid http:// or https:// media URL.")
+    return clean_url
+
+
+def _is_youtube_url(clean_url: str) -> bool:
+    hostname = (urlparse(clean_url).hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return False
+    return (
+        hostname in YOUTUBE_HOSTS
+        or hostname.endswith(".youtube.com")
+        or hostname.endswith(".youtube-nocookie.com")
+    )
 
 
 def _format_duration(seconds: int | float | None) -> str | None:
-    if not seconds or seconds <= 0:
+    if seconds is None or seconds <= 0:
         return None
     total = int(seconds)
-    h, rem = divmod(total, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
 
 
-@app.get("/")
-def health():
-    return {"status": "ok"}
-
-
-@app.post("/api/info")
-def get_media_info(req: InfoRequest):
-    url = _validate_http_url(req.url)
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "skip_download": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to inspect media URL: {exc}")
-
-    formats_out = []
-    seen_labels = set()
+def _build_format_options(info: dict[str, Any]) -> list[dict[str, Any]]:
     raw_formats = info.get("formats") or []
+    options: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
 
-    # ১. সরাসরি সেরা অডিও+ভিডিও যুক্ত ফরম্যাট (Facebook/Direct MP4-এর জন্য সবচেয়ে নির্ভরযোগ্য)
-    formats_out.append({
-        "formatId": "best[ext=mp4]/best",
-        "label": "Best Video + Audio (MP4)",
-        "ext": "mp4",
-        "mediaType": "VIDEO",
-        "mimeType": "video/mp4",
-        "sizeBytes": -1,
-    })
-    seen_labels.add("Best Video + Audio (MP4)")
-
-    # ২. অন্যান্য ভিডিও+অডিও যুক্ত ফরম্যাটগুলো বের করা (Facebook-এর unknown codec সহ)
-    progressive_video = [
+    # Video formats (combined video + audio streams preferred)
+    video_formats = [
         f for f in raw_formats
         if f.get("url")
-        and f.get("vcodec") != "none"
-        and f.get("acodec") != "none"
-        and f.get("ext") in ("mp4", "webm")
+        and f.get("vcodec") not in {None, "none"}
+        and f.get("acodec") not in {None, "none"}
     ]
-    progressive_video.sort(key=lambda x: x.get("height") or 0, reverse=True)
+    video_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
 
-    for f in progressive_video:
-        height = f.get("height")
-        ext = (f.get("ext") or "mp4").lower()
-        fmt_note = f.get("format_note") or ""
-        if height:
-            label = f"{height}p {ext.upper()}"
-        elif fmt_note:
-            label = f"{fmt_note} ({ext.upper()})"
-        else:
-            label = f"Video ({ext.upper()})"
-
+    for fmt in video_formats:
+        height = fmt.get("height")
+        ext = (fmt.get("ext") or "mp4").lower()
+        label = f"{height}p {ext.upper()}" if height else f"Video {ext.upper()}"
         if label in seen_labels:
             continue
         seen_labels.add(label)
-        formats_out.append({
-            "formatId": str(f.get("format_id")),
-            "label": label,
-            "ext": ext,
-            "mediaType": "VIDEO",
-            "mimeType": "video/webm" if ext == "webm" else "video/mp4",
-            "sizeBytes": f.get("filesize") or f.get("filesize_approx") or -1,
-        })
+        size_bytes = fmt.get("filesize") or fmt.get("filesize_approx") or -1
+        options.append(
+            {
+                "formatId": str(fmt.get("format_id") or "best"),
+                "label": label,
+                "ext": ext,
+                "mediaType": "video",
+                "mimeType": f"video/{'webm' if ext == 'webm' else 'mp4'}",
+                "downloadUrl": fmt.get("url"),
+                "sizeBytes": int(size_bytes) if size_bytes else -1,
+            }
+        )
 
-    # ৩. শুধু অডিও ফরম্যাট (যদি ইউজার শুধু অডিও নামাতে চায়)
-    audio_only = [
+    # Audio-only formats
+    audio_formats = [
         f for f in raw_formats
         if f.get("url")
-        and f.get("vcodec") == "none"
-        and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in {None, "none"}
+        and f.get("acodec") not in {None, "none"}
     ]
-    audio_only.sort(key=lambda x: x.get("abr") or 0, reverse=True)
-    if audio_only:
-        best_audio = audio_only[0]
-        ext = (best_audio.get("ext") or "m4a").lower()
-        formats_out.append({
-            "formatId": str(best_audio.get("format_id")),
-            "label": f"Audio Only ({ext.upper()})",
-            "ext": ext,
-            "mediaType": "AUDIO",
-            "mimeType": "audio/mpeg" if ext == "mp3" else ("audio/webm" if ext == "webm" else "audio/mp4"),
-            "sizeBytes": best_audio.get("filesize") or best_audio.get("filesize_approx") or -1,
-        })
+    audio_formats.sort(key=lambda f: (f.get("abr") or f.get("tbr") or 0), reverse=True)
+
+    for fmt in audio_formats:
+        ext = (fmt.get("ext") or "m4a").lower()
+        abr = fmt.get("abr")
+        label = f"Audio {int(abr)}kbps {ext.upper()}" if abr else f"Audio {ext.upper()}"
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
+        size_bytes = fmt.get("filesize") or fmt.get("filesize_approx") or -1
+        mime = "audio/webm" if ext == "webm" else ("audio/mpeg" if ext == "mp3" else "audio/mp4")
+        options.append(
+            {
+                "formatId": str(fmt.get("format_id") or "bestaudio"),
+                "label": label,
+                "ext": ext,
+                "mediaType": "audio",
+                "mimeType": mime,
+                "downloadUrl": fmt.get("url"),
+                "sizeBytes": int(size_bytes) if size_bytes else -1,
+            }
+        )
+
+    if not options and info.get("url"):
+        ext = (info.get("ext") or "mp4").lower()
+        options.append(
+            {
+                "formatId": str(info.get("format_id") or "best"),
+                "label": f"Direct {ext.upper()}",
+                "ext": ext,
+                "mediaType": "video",
+                "mimeType": f"video/{ext}",
+                "downloadUrl": info.get("url"),
+                "sizeBytes": int(info.get("filesize") or info.get("filesize_approx") or -1),
+            }
+        )
+
+    return options
+
+
+@app.post("/api/info")
+def get_media_info(request: InfoRequest) -> dict[str, Any]:
+    clean_url = _validate_http_url(request.url)
+
+    if _is_youtube_url(clean_url):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "YouTube stream extraction and unauthorized downloads are not supported. "
+                "YouTube content is subject to YouTube's Terms of Service and copyright rules."
+            ),
+        )
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(clean_url, download=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Unable to inspect media URL: {exc}") from exc
+
+    if not isinstance(info, dict):
+        raise HTTPException(status_code=404, detail="No media metadata found for this URL.")
+
+    formats = _build_format_options(info)
+    if not formats:
+        raise HTTPException(status_code=404, detail="No downloadable formats found for this URL.")
 
     return {
         "title": info.get("title") or "Media Stream",
-        "author": info.get("uploader") or info.get("channel") or urlparse(url).netloc,
+        "author": info.get("uploader") or info.get("channel") or "Media Server",
         "thumbnail": info.get("thumbnail"),
         "durationLabel": _format_duration(info.get("duration")),
-        "formats": formats_out[:6],
+        "formats": formats,
     }
 
 
 @app.post("/api/download")
-def get_download_url(req: DownloadRequest):
-    url = _validate_http_url(req.url)
-    requested_id = req.formatId or req.format or "best[ext=mp4]/best"
+def get_download_url(request: DownloadRequest) -> dict[str, Any]:
+    clean_url = _validate_http_url(request.url)
+
+    if _is_youtube_url(clean_url):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Unauthorized YouTube downloading is unavailable. "
+                "Play YouTube videos through the official YouTube app or an authorized source."
+            ),
+        )
+
+    requested_format = (request.formatId or request.format or "best").strip() or "best"
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
-        "noplaylist": True,
         "skip_download": True,
-        "format": requested_id,
+        "noplaylist": True,
+        "format": requested_format,
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+            info = ydl.extract_info(clean_url, download=False)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Could not resolve download link: {exc}")
+        raise HTTPException(status_code=400, detail=f"Unable to resolve download URL: {exc}") from exc
+
+    if not isinstance(info, dict):
+        raise HTTPException(status_code=404, detail="Could not resolve download URL.")
 
     direct_url = info.get("url")
     if not direct_url:
-        for f in info.get("formats") or []:
-            if str(f.get("format_id")) == str(requested_id) and f.get("url"):
-                direct_url = f["url"]
+        for fmt in info.get("formats") or []:
+            if str(fmt.get("format_id") or "") == requested_format and fmt.get("url"):
+                direct_url = fmt.get("url")
                 break
+        if not direct_url:
+            for fmt in info.get("formats") or []:
+                if fmt.get("url"):
+                    direct_url = fmt.get("url")
+                    break
 
     if not direct_url:
-        raise HTTPException(status_code=404, detail="No direct stream URL returned for the chosen format.")
+        raise HTTPException(status_code=404, detail="No direct download URL available.")
 
-    return {"downloadUrl": direct_url}
-    
+    return {
+        "downloadUrl": direct_url,
+        "title": info.get("title") or "Media Download",
+        "ext": info.get("ext") or request.ext or "mp4",
+    }
