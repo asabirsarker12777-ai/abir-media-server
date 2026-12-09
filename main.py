@@ -102,10 +102,7 @@ def _video_codec_priority(fmt: dict[str, Any]) -> int:
     return 1
 
 
-def _is_mp4_mux_compatible_vcodec(fmt: dict[str, Any]) -> bool:
-    vcodec = str(fmt.get("vcodec") or "").strip().lower()
-    if vcodec.startswith(("av01", "av1", "vp09", "vp9", "vp8")):
-        return False
+def _is_direct_video_container_for_mp4_mux(fmt: dict[str, Any]) -> bool:
     ext = str(fmt.get("ext") or "mp4").strip().lower()
     return ext in {"mp4", "m4v", "mov"}
 
@@ -194,12 +191,34 @@ def _build_format_options(info: dict[str, Any]) -> list[dict[str, Any]]:
     options: list[dict[str, Any]] = []
     seen_labels: set[str] = set()
 
+    for fmt in raw_formats:
+        logging.info(
+            "Raw format: format_id=%s ext=%s protocol=%s vcodec=%s acodec=%s width=%s height=%s resolution=%s tbr=%s",
+            fmt.get("format_id"),
+            fmt.get("ext"),
+            fmt.get("protocol"),
+            fmt.get("vcodec"),
+            fmt.get("acodec"),
+            fmt.get("width"),
+            fmt.get("height"),
+            fmt.get("resolution"),
+            fmt.get("tbr"),
+        )
+
+    video_exts = {"mp4", "m4v", "mov", "webm", "mkv", "3gp"}
+    audio_exts = {"m4a", "mp3", "aac", "opus", "ogg", "wav", "flac"}
+
     # Audio-only formats (also used to pick the best audio stream for video-only options)
     audio_formats = [
         f for f in raw_formats
         if f.get("url")
-        and f.get("vcodec") in {None, "none"}
-        and f.get("acodec") not in {None, "none"}
+        and (
+            (f.get("vcodec") == "none" and f.get("acodec") not in {None, "none"})
+            or (
+                f.get("vcodec") in {None, "none"}
+                and str(f.get("ext") or "").strip().lower() in audio_exts
+            )
+        )
     ]
     direct_audio_formats = [f for f in audio_formats if _is_direct_http_format(f)]
     direct_audio_formats.sort(
@@ -215,16 +234,31 @@ def _build_format_options(info: dict[str, Any]) -> list[dict[str, Any]]:
         else None
     )
 
-    # Combined video + audio formats (keep existing behavior intact)
+    # Combined video + audio formats (including progressive MP4s like Facebook sd/hd where vcodec/acodec may be None)
     video_formats = [
         f for f in raw_formats
         if f.get("url")
-        and f.get("vcodec") not in {None, "none"}
-        and f.get("acodec") not in {None, "none"}
+        and (
+            (f.get("vcodec") not in {None, "none"} and f.get("acodec") not in {None, "none"})
+            or (
+                f.get("vcodec") is None
+                and f.get("acodec") is None
+                and str(f.get("ext") or "").strip().lower() in video_exts
+                and _is_direct_http_format(f)
+            )
+            or (
+                f.get("vcodec") not in {None, "none"}
+                and f.get("acodec") is None
+                and str(f.get("format_id") or "").strip().lower() in {"hd", "sd"}
+                and str(f.get("ext") or "").strip().lower() in video_exts
+                and _is_direct_http_format(f)
+            )
+        )
     ]
     video_formats.sort(
         key=lambda f: (
             get_quality_number(f, info, raw_formats),
+            1 if str(f.get("format_id") or "").strip().lower() == "hd" else 0,
             _video_codec_priority(f),
             f.get("tbr") or 0,
         ),
@@ -234,7 +268,15 @@ def _build_format_options(info: dict[str, Any]) -> list[dict[str, Any]]:
     for fmt in video_formats:
         short_side = get_quality_number(fmt, info, raw_formats)
         ext = (fmt.get("ext") or "mp4").lower()
-        label = f"{short_side}p {ext.upper()}" if short_side > 0 else f"Video {ext.upper()}"
+        fmt_id_lower = str(fmt.get("format_id") or "").strip().lower()
+        if short_side > 0:
+            label = f"{short_side}p {ext.upper()}"
+        elif fmt_id_lower == "hd":
+            label = f"HD {ext.upper()}"
+        elif fmt_id_lower == "sd":
+            label = f"SD {ext.upper()}"
+        else:
+            label = f"Video {ext.upper()}"
         logging.info(
             "Video format: format_id=%s vcodec=%s width=%s height=%s resolution=%s label=%s",
             fmt.get("format_id"),
@@ -260,14 +302,14 @@ def _build_format_options(info: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
-    # Direct video-only formats (e.g. Facebook / Instagram HD streams paired with best audioUrl)
-    # Only keep MP4-mux-compatible codecs (H.264/HEVC) and skip AV1/VP9 so Android MediaMuxer succeeds.
+    # Direct video-only formats (e.g. Facebook / Instagram HD streams paired with best audioUrl).
+    # Prefer H.264 (avc1) over HEVC and AV1/VP9, while keeping AV1/VP9 if H.264 is absent.
     video_only_formats = [
         f for f in raw_formats
         if f.get("vcodec") not in {None, "none"}
         and f.get("acodec") in {None, "none"}
         and _is_direct_http_format(f)
-        and _is_mp4_mux_compatible_vcodec(f)
+        and _is_direct_video_container_for_mp4_mux(f)
     ]
     video_only_formats.sort(
         key=lambda f: (
