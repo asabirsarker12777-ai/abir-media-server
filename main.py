@@ -447,4 +447,4 @@ def get_download_url(request: DownloadRequest) -> dict[str, Any]:
         "downloadUrl": direct_url,
         "title": info.get("title") or "Media Download",
         "ext": info.get("ext") or request.ext or "mp4",
-    }
+        }
